@@ -1,13 +1,21 @@
 ---
 name: babysit-pr
-description: Use when you want a PR shepherded to merge hands-off — monitor any GitHub PR end-to-end across days, rerun flaky CI, reply to and fix review comments (incl. Copilot), resolve conflicts, nudge a stalled reviewer on Slack after 24h, and auto-merge when green. Also triggers on "push & babysit" / "push and babysit": commit and push the current work, open the PR, then babysit it to merge.
+description: Use when you want a PR shepherded to merge hands-off — monitor any GitHub PR end-to-end across days, rerun flaky CI, surface NEW review comments with a suggested fix for your approval (incl. Copilot, never auto-implements), resolve conflicts, nudge a stalled reviewer on Slack after 24h, and auto-merge when green. Ignores everything pre-existing on the PR at invocation. Also triggers on "push & babysit" / "push and babysit": commit and push the current work, open the PR, then babysit it to merge.
 argument-hint: <PR-number-or-link> [natural language instructions]
 model: opus
 ---
 
 # Babysit PR
 
-Watches a pull request until it's merged: reruns flaky checks, fixes review feedback, resolves merge conflicts, nudges a stalled reviewer on Slack, and merges when everything is green. Keeps polling on its own until the PR is done or something needs your attention. Works on **any repo** and **auto-detects the build/format/test toolchain** for that repo.
+Watches a pull request until it's merged: reruns flaky checks, surfaces review feedback for your approval, resolves merge conflicts, nudges a stalled reviewer on Slack, and merges when everything is green. Keeps polling on its own until the PR is done or something needs your attention. Works on **any repo** and **auto-detects the build/format/test toolchain** for that repo.
+
+## Operating principles (read first — these override everything below)
+
+1. **Baseline on invocation — ignore all pre-existing state.** The moment you start babysitting an existing PR, snapshot what's already there: every existing review/comment, every check that's already failing or alerting, and the current HEAD SHA. Treat **all of it as out of scope** — do not fix it, reply to it, or rerun it. You are only responsible for what happens *after* you start watching. (Only merge conflicts and the final merge apply to the PR as a whole; everything else is gated by the baseline.) If a pre-existing failure blocks the merge, report it **once** and ask — never fix it yourself.
+
+2. **Never implement on your own — always ask first.** For anything new that arises during the babysit (a new review comment, a new CI failure), you do **not** decide to make code changes. Surface it to the user, ideally with a concrete **suggested fix**, and ask what they want. The user will tell you to fix it (and how) or to ignore it. Only act after they say so. Rerunning a flaky check is fine (it changes nothing); **editing code, committing, pushing, or replying to a reviewer always needs the user's explicit go-ahead.**
+
+   Three carve-outs are part of babysitting itself and don't need a fresh go-ahead: the **Mode B "push & babysit" push** (the invocation *is* the go-ahead to ship the current work), a **clean branch-update** with no code changes (step 2), and the **final merge** when the PR is green. A merge conflict that needs real code edits is *not* a carve-out — it's a code change like any other, so step 2 surfaces it and asks first.
 
 ## Two entry modes
 
@@ -70,7 +78,7 @@ Prefer the repo's own scripts/targets when present (e.g. `package.json` `scripts
 In Mode B, run **Step 0** first to push and open the PR. Then run steps 1-7 once directly. Then kick off `/loop` with the cycle instructions inline so it keeps running on its own:
 
 ```
-/loop {INTERVAL} Run one babysit cycle for PR #{PR_NUMBER} in {REPO}: check PR status, resolve conflicts, rerun flaky CI, handle review comments, escalate to Slack if stalled 24h, try to merge, report status.
+/loop {INTERVAL} Run one babysit cycle for PR #{PR_NUMBER} in {REPO}: check PR status, resolve conflicts, rerun flaky CI on NEW failures only, surface any NEW review comments or failures to me with a suggested fix and wait for my go-ahead (never auto-implement; ignore everything pre-existing from the baseline), escalate to Slack if stalled 24h, try to merge, report status.
 ```
 
 Don't call `/babysit-pr` recursively from `/loop`. Use `/loop` with the cycle instructions embedded, not with the skill name.
@@ -132,20 +140,25 @@ Note the `mergeable` status, `headRefOid` (HEAD SHA), `headRefName` (branch), `b
 gh pr view {PR_NUMBER} --repo {REPO} --json title,body,closingIssuesReferences
 ```
 
+**Establish the baseline (first cycle only) — then ignore everything pre-existing.** On your very first cycle for this PR, snapshot the state that already exists *before* you started watching, and treat all of it as out of scope for the entire babysit:
+```bash
+gh pr view {PR_NUMBER} --repo {REPO} --json headRefOid                                  # current HEAD SHA — the baseline boundary
+gh api repos/{REPO}/pulls/{PR_NUMBER}/comments --jq '[.[].id]'                          # pre-existing inline comment IDs
+gh api repos/{REPO}/pulls/{PR_NUMBER}/reviews  --jq '[.[].id]'                          # pre-existing review IDs
+gh pr checks {PR_NUMBER} --repo {REPO}                                                  # pre-existing check states
+```
+Record the baseline HEAD SHA, the set of existing comment/review IDs, and which checks are already failing/alerting. **Everything in this baseline is permanently ignored** — you never fix it, reply to it, or rerun it, no matter how it looks. From here on you only act on activity that appears *after* the baseline: comments posted later, and check failures on commits made after the baseline SHA. If a pre-existing (baseline) failure is a required check that blocks the merge, mention it **once** in your report and ask the user whether they want it addressed — but never touch it on your own. (In Mode B the baseline is effectively empty: you just opened the PR, so everything that arrives is new.)
+
 ### 2. Resolve merge conflicts
 
 Only if the PR has merge conflicts:
 
-1. Try updating the branch via GitHub first:
+1. Try the clean branch-update via GitHub first — this makes no code changes, so it's safe to do on your own:
    ```bash
    gh api repos/{REPO}/pulls/{PR_NUMBER}/update-branch -X PUT -f expected_head_sha={HEAD_SHA}
    ```
-2. If that fails because of real conflicts, resolve locally:
-   - Fetch and check out the PR branch
-   - Merge the base branch
-   - Resolve conflicts, keeping the PR's intent while incorporating base branch changes
-   - Commit and push
-3. Say what conflicts were resolved.
+2. If that fails because of real conflicts that need code edits, **don't resolve them on your own** — resolving a conflict edits code, which is gated by principle 2. Surface it to the user: name the conflicting files, outline how you'd resolve them (keeping the PR's intent while incorporating base-branch changes), and ask for the go-ahead. Only after they approve: fetch and check out the branch, merge the base, resolve as agreed, run build → format → test, commit, and push.
+3. Say what conflicts were resolved — or that you're paused waiting on the user's go-ahead.
 
 ### 3. Check CI and rerun flaky checks
 
@@ -155,26 +168,18 @@ gh pr checks {PR_NUMBER} --repo {REPO}
 
 - All passing: move on to step 4.
 - Still running: say "CI running, will check next cycle" and stop.
-- Failing: figure out what kind of check it is before rerunning.
+- Failing: **first decide whether it's pre-existing.** If the check was already failing/alerting in your baseline (step 1), it's out of scope — **ignore it.** Don't rerun it, don't diagnose it, don't fix it. (If it's a required check blocking the merge, that's the one-time "ask the user" note from step 1 — nothing more.) Only the rest of this step applies to a **new** failure: a check that started failing on a commit made *after* the baseline SHA.
 
-**Special case: documentation bots and other non-rerunnable checks.**
-Some checks (like a documentation-assistant bot) can't be rerun and need user action (e.g., commenting on the PR, approving a summary). If a check is failing and you're not sure what it needs, read its GitHub Action workflow YAML to understand what triggers it:
-```bash
-gh api repos/{REPO}/actions/runs/{RUN_ID} --jq '.path' | xargs -I {} gh api repos/{REPO}/contents/{} --jq '.content' | base64 -d
-```
-If the check needs user input, tell the user what's needed and skip it. Don't try to rerun it.
+For a new failure:
 
-**Normal CI checks:** rerun them:
+**Rerunning is allowed without asking** — it changes nothing on the PR. It's the one CI action you take on your own. Documentation bots and other non-rerunnable checks that need user action can't be reran — read the workflow YAML to understand what they need, then tell the user and skip:
 ```bash
-gh run rerun {RUN_ID} --repo {REPO} --failed
+gh api repos/{REPO}/actions/runs/{RUN_ID} --jq '.path' | xargs -I {} gh api repos/{REPO}/contents/{} --jq '.content' | base64 -d   # inspect a non-rerunnable check
+gh run rerun {RUN_ID} --repo {REPO} --failed                                                                                    # rerun a normal (possibly flaky) check
 ```
 Say which checks are being rerun. Stop and let CI run.
 
-Track how many times you've rerun each check (per check name, on the same HEAD SHA). If a check has failed 5 times on the same SHA, stop rerunning it. Tell the user which check keeps failing and ask if they want you to investigate and fix it.
-
-If the user says yes: check out the branch, diagnose the failure, fix it, run the repo's build → format → test (see Toolchain auto-detection), commit and push.
-
-If the user says no: move on.
+Track reruns per check name on the same HEAD SHA, capped at 5. If a new check has failed 5 times on the same SHA, it isn't flaky — **stop and surface it to the user**: name the check, summarize the failure, and offer a concrete **suggested fix**. **Do not fix it yourself.** Wait for the user to tell you to fix it (and how) or to ignore it; only then act (check out the branch, make the approved change, build → format → test, commit, push).
 
 ### 4. Handle review comments (iterate every cycle, including Copilot)
 
@@ -185,42 +190,35 @@ gh api repos/{REPO}/pulls/{PR_NUMBER}/reviews
 gh api repos/{REPO}/pulls/{PR_NUMBER}/comments
 ```
 
-Build a worklist of every comment that is **unresolved** AND **non-outdated** AND **does not already have a reply from us** (check `in_reply_to_id` chains). Treat Copilot (`user.login` like `copilot-pull-request-reviewer[bot]` or `Copilot`) the same as human reviewers.
+Build a worklist of every comment that is **posted after your baseline (step 1)** AND **unresolved** AND **non-outdated** AND **does not already have a reply from us** (check `in_reply_to_id` chains). **Pre-existing (baseline) comments are never in the worklist** — they're out of scope and you neither act on them nor reply to them. Treat Copilot (`user.login` like `copilot-pull-request-reviewer[bot]` or `Copilot`) the same as human reviewers.
 
-For each comment in the worklist, **make a high-judgment call against the objective anchor** (step 1), then act → reply. The core question for every comment is: *does acting on this serve the PR's original objective?*
+For each comment in the worklist, judge it against the objective anchor (step 1) — but **never implement on your own.** Your job is to triage and surface, not to change code or reply unprompted.
 
-**Decision framework:**
+**What to do with each new comment:**
 
-1. **Implement autonomously when ALL of these hold** — the change clearly serves or preserves the original objective, AND it's a genuine improvement (or fixes/avoids a real bug, security, or correctness issue), AND it's reasonably scoped and low-risk (no architectural shift, no scope creep). In that case: check out the branch, make the change, run the repo's build → format → test, commit, push, and reply explaining what you did and *why it advances the goal*. Don't wait for permission — this is exactly the autonomous case.
+1. **Praise / LGTM / pure approval:** skip — no reply, no action.
 
-2. **Reject autonomously** when the comment doesn't hold up against the objective and you can say why with confidence — a false positive (the code already handles it — cite the file/line), an out-of-scope ask, a nit you're deferring, or a question you can answer in one line. Reply with a clear one-liner reason. (Praise / LGTM: skip, no reply.)
+2. **Anything actionable** (a fix request, a question, a suggestion, a possible bug — from a human or Copilot): **do not implement it and do not reply yet.** Stop the `/loop` and bring it to the user in-session:
+   - Quote or summarize the comment and say who left it.
+   - Give your read of it against the PR's objective — is it in scope, a real issue, or a nit?
+   - Offer a concrete **suggested fix** (or a suggested reply, if you'd push back). This is a suggestion only — not an applied change.
+   - Ask the user what they want: apply your suggestion, do something else, or ignore it.
 
-3. **Pause and ask the user** when it's NOT straightforward — the comment trades off against the original objective, would expand scope, implies an architectural change, conflicts with a decision the PR already made, or you're genuinely uncertain whether it solves the problem. **Stop the `/loop`** and present in the session: your read of the comment, the realistic options, and your recommendation. Do not implement or merge past it. Once you and the user agree on next steps, act on that and continue the loop. (This judgment call is handled in-session, NOT over Slack — Slack is only for the 24h reviewer nudge in step 5.)
+   Only after the user decides do you act — make the change they approved (build → format → test → commit → push), and/or post the reply they approved, or leave it alone. **Never edit code, commit, push, or reply to a reviewer before the user has told you to.** This is handled in-session, NOT over Slack (Slack is only for the 24h reviewer nudge in step 5).
 
-**Every comment you handle autonomously gets exactly one reply** in this cycle, a single one-liner:
-
-- **Implemented**: `Changed: <what was modified> — <why it serves the goal>` — e.g. `Changed: replaced as-cast with pattern match in Client.cs:142 — avoids the null-ref the original fix was meant to prevent`.
-- **Rejected**: `Rejected: <one-liner reason>` — e.g. `Rejected: intentional — the null path is handled by the caller in Client.cs:88` or `Rejected: out of scope for this PR, tracked in TICKET-XXXX`.
-
-(Comments you escalate in case 3 don't get an auto-reply — you reply after agreeing with the user on the resolution.)
-
-Reply to a review comment (creates a threaded reply):
+There are no auto-replies. A reply goes out only with the user's go-ahead, after you've agreed on the resolution; word it however the agreed outcome calls for. Reply endpoints, once approved:
 ```bash
-gh api repos/{REPO}/pulls/{PR_NUMBER}/comments/{COMMENT_ID}/replies -f body="Changed: ..."
+gh api repos/{REPO}/pulls/{PR_NUMBER}/comments/{COMMENT_ID}/replies -f body="..."   # threaded reply to an inline comment
+gh pr comment {PR_NUMBER} --repo {REPO} --body "..."                                 # general (issue-level) comment
 ```
+When the user approves fixes for several related comments at once, batch them: make all the edits, one commit + push, then post each approved reply. This keeps PR history clean.
 
-Batch fixes when multiple comments touch related code: make all the edits, then a single commit + push, then reply individually to each comment with its own one-liner. This keeps the PR history clean and avoids one-commit-per-nit churn.
-
-Also check general PR comments (issue-level, not inline) for actionable requests (fix requests, rebase requests, etc.) and handle them the same way — reply with `Changed:` or `Rejected:`:
+Also scan general PR comments (issue-level, not inline) for **new** actionable requests and handle them the same way — surface + suggest + ask, never auto-act:
 ```bash
 gh pr view {PR_NUMBER} --repo {REPO} --json comments
 ```
-General comments use a different reply endpoint:
-```bash
-gh pr comment {PR_NUMBER} --repo {REPO} --body "Changed: ..."
-```
 
-After replying to everything in the worklist, fall through to step 5/6. Don't wait a cycle to merge if the worklist is empty and CI is green.
+If the worklist is empty (no new comments since the baseline) and CI is green, fall through to step 5/6.
 
 ### 5. Escalate to Slack if the PR is stalled (24h)
 
@@ -289,6 +287,6 @@ On a no-op cycle (nothing changed, still waiting on CI or review), say nothing �
 2. Never merge if any check is still running
 3. Never dismiss reviews, only resolve threads after fixing
 4. Always run the repo's formatter before committing and build before pushing (when such a command exists — see Toolchain auto-detection)
-5. Judge every comment against the PR's original objective. Implement autonomously only when it clearly serves the goal, is a real improvement, and is reasonably scoped. When it's not straightforward (trade-offs, scope creep, architectural change, conflicts with the PR's intent, or genuine uncertainty), pause the loop and ask the user in-session with options + a recommendation; don't merge past it.
-6. Every comment you handle gets exactly one reply per cycle: `Changed: <one-liner>` or `Rejected: <one-liner>`. Comments escalated to the user get their reply after you agree on the resolution. Never silently ignore a comment.
+5. Ignore everything pre-existing. All comments and CI alerts captured in the baseline (step 1) are out of scope — never fix, reply to, or rerun them. A required baseline failure that blocks merge gets one report-and-ask, nothing more.
+6. Never implement on your own. For any NEW comment or NEW CI failure, surface it to the user with a suggested fix and ask first; only edit code, commit, push, or reply after they explicitly say so. Rerunning a flaky check is the only CI action you take without asking. Don't merge past an unaddressed new comment.
 7. Slack-nudge a reviewer at most once per 24h window — never spam. Skip entirely if the user said not to escalate.
